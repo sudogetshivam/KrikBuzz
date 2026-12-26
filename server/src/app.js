@@ -5,12 +5,14 @@ import helmet from 'helmet';
 import { createAskRouter } from './routes/ask.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createChatRouter } from './routes/chat.js';
+import { createMatchesRouter } from './routes/matches.js';
 import { createPredictionRouter } from './routes/predictions.js';
 
 export function createApp({
   env,
   clientDistPath,
   authRateLimit,
+  matchesOptions,
   predictionService,
   chatOptions,
   askOptions,
@@ -28,6 +30,10 @@ export function createApp({
 
   if (env) {
     app.use('/api/auth', createAuthRouter({ env, ...authRateLimit }));
+  }
+
+  if (env && matchesOptions) {
+    app.use('/api', createMatchesRouter({ env, ...matchesOptions }));
   }
 
   if (env && predictionService) {
