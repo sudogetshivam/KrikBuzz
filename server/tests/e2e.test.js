@@ -1,0 +1,306 @@
+import request from 'supertest';
+import WebSocket from 'ws';
+import { afterEach, describe, expect, it } from 'vitest';
+import { composeServer } from '../src/compose.js';
+import { loadEnv } from '../src/config/env.js';
+import { signToken } from '../src/middleware/auth.js';
+
+const testEnv = loadEnv({
+  NODE_ENV: 'test',
+  MONGODB_URI: 'mongodb://127.0.0.1:27017/krikbuzz-test',
+  JWT_SECRET: 'e2e-test-secret-at-least-16-chars',
+  JWT_EXPIRES_IN: '1h',
+});
+
+function createMemoryRepos() {
+  const matches = new Map();
+  const balls = [];
+  const predictions = [];
+  const chats = [];
+  const summaries = [];
+  let pId = 1;
+  let cId = 1;
+
+  const matchRepo = {
+    balls,
+    async ensureMatch(cfg) {
+      if (!matches.has(cfg._id)) {
+        matches.set(cfg._id, {
+          _id: cfg._id,
+          teams: cfg.teams,
+          cycle: 1,
+          status: 'live',
+        });
+      }
+      return { ...matches.get(cfg._id) };
+    },
+    async updateMatch(matchId, patch) {
+      const next = { ...matches.get(matchId), ...patch };
+      matches.set(matchId, next);
+      return { ...next };
+    },
+    async getGlobalLastSeq(matchId) {
+      const list = balls.filter((b) => b.matchId === matchId);
+      return list.length ? Math.max(...list.map((b) => b.seq)) : 0;
+    },
+    async getBallsForCycle(matchId, cycle) {
+      return balls
+        .filter((b) => b.matchId === matchId && b.cycle === cycle)
+        .sort((a, b) => a.seq - b.seq);
+    },
+    async getBallsAfter(matchId, sinceSeq) {
+      return balls
+        .filter((b) => b.matchId === matchId && b.seq > sinceSeq)
+        .sort((a, b) => a.seq - b.seq);
+    },
+    async saveBall(ball) {
+      if (balls.some((b) => b.matchId === ball.matchId && b.seq === ball.seq)) {
+        const err = new Error('E11000 duplicate seq');
+        err.code = 11000;
+        throw err;
+      }
+      const saved = { ...ball };
+      balls.push(saved);
+      return saved;
+    },
+    async updateBallCommentary(matchId, seq, commentary) {
+      const found = balls.find((b) => b.matchId === matchId && b.seq === seq);
+      if (found) found.commentary = commentary;
+    },
+  };
+
+  const predictionRepo = {
+    async create(doc) {
+      const dup = predictions.some(
+        (p) =>
+          p.matchId === doc.matchId &&
+          p.cycle === doc.cycle &&
+          p.innings === doc.innings &&
+          p.over === doc.over &&
+          p.userId === doc.userId
+      );
+      if (dup) {
+        const err = new Error('E11000 duplicate');
+        err.code = 11000;
+        throw err;
+      }
+      const created = { ...doc, _id: String(pId++) };
+      predictions.push(created);
+      return created;
+    },
+    async findOpenForOver({ matchId, cycle, innings, over }) {
+      return predictions.filter(
+        (p) =>
+          p.matchId === matchId &&
+          p.cycle === cycle &&
+          p.innings === innings &&
+          p.over === over &&
+          p.status === 'open'
+      );
+    },
+    async markScoredById(id, { points, actualRuns, actualBucket }) {
+      const p = predictions.find((d) => d._id === id && d.status === 'open');
+      if (!p) return 0;
+      p.status = 'scored';
+      p.points = points;
+      p.actualRuns = actualRuns;
+      p.actualBucket = actualBucket;
+      return 1;
+    },
+    async voidByFilter(filter) {
+      let count = 0;
+      for (const p of predictions) {
+        if (p.status !== 'open') continue;
+        if (filter.matchId && p.matchId !== filter.matchId) continue;
+        if (filter.cycle !== undefined && p.cycle !== filter.cycle) continue;
+        if (filter.innings !== undefined && p.innings !== filter.innings) continue;
+        if (filter.over?.$gte !== undefined && p.over < filter.over.$gte) continue;
+        p.status = 'void';
+        p.points = 0;
+        count += 1;
+      }
+      return count;
+    },
+    async getLeaderboard(matchId) {
+      const byUser = new Map();
+      for (const p of predictions) {
+        if (p.matchId !== matchId || p.status !== 'scored') continue;
+        const row = byUser.get(p.userId) || {
+          userId: p.userId,
+          name: 'Fan',
+          points: 0,
+          exactCount: 0,
+          closeCount: 0,
+          predictions: 0,
+        };
+        row.points += p.points;
+        if (p.points === 10) row.exactCount += 1;
+        if (p.points === 3) row.closeCount += 1;
+        row.predictions += 1;
+        byUser.set(p.userId, row);
+      }
+      return Array.from(byUser.values()).sort((a, b) => b.points - a.points);
+    },
+  };
+
+  const chatRepo = {
+    async create({ matchId, userId, userName, text }) {
+      const msg = {
+        id: String(cId++),
+        matchId,
+        userId,
+        userName,
+        text,
+        createdAt: new Date().toISOString(),
+      };
+      chats.push(msg);
+      return msg;
+    },
+    async listRecent(matchId, limit = 50) {
+      return chats.filter((c) => c.matchId === matchId).slice(-limit);
+    },
+  };
+
+  const summaryRepo = {
+    async save(summary) {
+      summaries.push(summary);
+      return summary;
+    },
+  };
+
+  return { matchRepo, predictionRepo, chatRepo, summaryRepo, summaries };
+}
+
+describe('End-to-end composition (Step B)', () => {
+  let composed = null;
+
+  afterEach(async () => {
+    if (composed) {
+      await composed.close();
+      composed = null;
+    }
+  });
+
+  it('boots composeServer and hits every contract endpoint + WebSocket with zero 404s', async () => {
+    const repos = createMemoryRepos();
+    composed = composeServer({
+      env: testEnv,
+      ...repos,
+      intervalMs: 60_000,
+    });
+    await composed.init();
+
+    await new Promise((resolve) => composed.server.listen(0, '127.0.0.1', resolve));
+    const { port } = composed.server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const wsUrl = `ws://127.0.0.1:${port}/ws`;
+
+    const fanToken = signToken(
+      { _id: 'fan1', email: 'fan@example.com', name: 'Fan One', role: 'fan' },
+      testEnv
+    );
+    const adminToken = signToken(
+      { _id: 'adm1', email: 'admin@example.com', name: 'Admin', role: 'admin' },
+      testEnv
+    );
+
+    // 1. Health
+    const health = await request(baseUrl).get('/api/health');
+    expect(health.status).toBe(200);
+    expect(health.body).toEqual({ status: 'ok' });
+
+    // 2. Auth routes mounted (validation returns 400, NOT 404)
+    expect((await request(baseUrl).post('/api/auth/signup').send({})).status).toBe(400);
+    expect((await request(baseUrl).post('/api/auth/login').send({})).status).toBe(400);
+
+    // 3. Matches & Match detail
+    const matchesRes = await request(baseUrl).get('/api/matches');
+    expect(matchesRes.status).toBe(200);
+    expect(matchesRes.body.matches).toHaveLength(1);
+
+    const detailRes = await request(baseUrl).get('/api/matches/demo');
+    expect(detailRes.status).toBe(200);
+    expect(detailRes.body.match._id).toBe('demo');
+    expect(detailRes.body.scorecard.innings).toHaveLength(1);
+
+    // 4. Predictions window & submit + Leaderboard
+    const winRes = await request(baseUrl).get('/api/matches/demo/predictions/window');
+    expect(winRes.status).toBe(200);
+    const { innings, over } = winRes.body.window;
+
+    const predRes = await request(baseUrl)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${fanToken}`)
+      .send({ innings, over, bucket: '6-10' });
+    expect(predRes.status).toBe(201);
+
+    const lbRes = await request(baseUrl).get('/api/matches/demo/leaderboard');
+    expect(lbRes.status).toBe(200);
+    expect(Array.isArray(lbRes.body.leaderboard)).toBe(true);
+
+    // 5. Simulate ball (fan 403, admin 200)
+    expect(
+      (
+        await request(baseUrl)
+          .post('/api/matches/demo/simulate')
+          .set('Authorization', `Bearer ${fanToken}`)
+          .send({ action: 'ball' })
+      ).status
+    ).toBe(403);
+
+    const sim1 = await request(baseUrl)
+      .post('/api/matches/demo/simulate')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ action: 'ball' });
+    expect(sim1.status).toBe(200);
+    expect(sim1.body.ball.seq).toBe(1);
+
+    // 6. Balls endpoint
+    const ballsRes = await request(baseUrl).get('/api/matches/demo/balls?since=0');
+    expect(ballsRes.status).toBe(200);
+    expect(ballsRes.body.balls.map((b) => b.seq)).toEqual([1]);
+
+    // 7. WebSocket replay (?since=0) + live ball broadcast
+    const wsMessages = [];
+    const ws = new WebSocket(`${wsUrl}?matchId=demo&since=0`);
+    await new Promise((resolve, reject) => {
+      ws.on('message', (raw) => wsMessages.push(JSON.parse(raw.toString())));
+      ws.once('open', resolve);
+      ws.once('error', reject);
+    });
+
+    await request(baseUrl)
+      .post('/api/matches/demo/simulate')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ action: 'ball' });
+
+    await new Promise((r) => setTimeout(r, 80));
+    ws.close();
+
+    const ballSeqs = wsMessages
+      .filter((m) => m.type === 'ball')
+      .map((m) => m.seq);
+    expect(ballSeqs).toEqual([1, 2]);
+    expect(wsMessages.find((m) => m.type === 'ball' && m.seq === 2)?.sentAt).toBeTypeOf('number');
+
+    // 8. Chat POST + GET
+    const chatPost = await request(baseUrl)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${fanToken}`)
+      .send({ text: 'Great match!' });
+    expect(chatPost.status).toBe(201);
+    expect(chatPost.body.message.text).toBe('Great match!');
+
+    const chatGet = await request(baseUrl).get('/api/matches/demo/chat');
+    expect(chatGet.status).toBe(200);
+    expect(chatGet.body.messages).toHaveLength(1);
+
+    // 9. Ask
+    const askRes = await request(baseUrl)
+      .post('/api/matches/demo/ask')
+      .set('Authorization', `Bearer ${fanToken}`)
+      .send({ question: 'What is the score?' });
+    expect(askRes.status).toBe(200);
+    expect(typeof askRes.body.answer).toBe('string');
+  });
+});
