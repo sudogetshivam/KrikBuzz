@@ -57,6 +57,18 @@ export function createMongoosePredictionRepo() {
       return res.modifiedCount;
     },
 
+    async findByUser(matchId, userId, limit = 30) {
+      const docs = await Prediction.find({ matchId, userId })
+        .sort({ cycle: -1, innings: -1, over: -1 })
+        .limit(limit)
+        .lean();
+      return docs.map((d) => ({
+        ...d,
+        _id: String(d._id),
+        userId: String(d.userId),
+      }));
+    },
+
     async getLeaderboard(matchId) {
       return Prediction.aggregate([
         { $match: { matchId, status: 'scored' } },
@@ -225,6 +237,29 @@ export function createPredictionService({
     return repo.getLeaderboard(matchId);
   }
 
+  async function getUserPredictions({ matchId, userId, limit = 30 }) {
+    const state = getMatchState(matchId);
+    if (!state) {
+      throw new PredictionError('Match not found', 404);
+    }
+    if (typeof repo.findByUser !== 'function') return [];
+    const docs = await repo.findByUser(matchId, userId, limit);
+    return docs.map((d) => ({
+      id: String(d._id ?? d.id),
+      matchId: d.matchId,
+      cycle: d.cycle,
+      innings: d.innings,
+      over: d.over,
+      userId: String(d.userId),
+      bucket: d.bucket,
+      status: d.status,
+      points: d.points ?? null,
+      actualRuns: d.actualRuns ?? null,
+      actualBucket: d.actualBucket ?? null,
+      createdAt: d.createdAt ? new Date(d.createdAt).toISOString() : null,
+    }));
+  }
+
   return {
     getWindow,
     submitPrediction,
@@ -232,5 +267,6 @@ export function createPredictionService({
     voidUnbowledOvers,
     voidCycle,
     getLeaderboard,
+    getUserPredictions,
   };
 }

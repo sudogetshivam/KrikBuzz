@@ -24,6 +24,8 @@ const LOCAL_BLOCK_TERMS = [
   'stfu',
   'kys',
   'kill yourself',
+  'ashamed you were born',
+  'wish you were dead',
   // Hinglish / romanized Hindi
   'madarchod',
   'bhenchod',
@@ -196,10 +198,16 @@ export async function moderateChatText(
 
     const parsed = parseModerationVerdict(rawVerdict);
     if (!parsed) {
+      console.warn(
+        '[moderation] LLM returned an invalid verdict format; falling back to local list'
+      );
       return { allow: true, reason: null, source: 'local_fallback' };
     }
     return { ...parsed, source: 'llm' };
-  } catch {
+  } catch (err) {
+    console.warn(
+      `[moderation] LLM check failed (${err?.code || err?.message || 'unknown error'}); falling back to local list`
+    );
     return { allow: true, reason: null, source: 'local_fallback' };
   }
 }

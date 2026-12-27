@@ -40,8 +40,10 @@ export function createWsHub({
   heartbeatIntervalMs = DEFAULT_HEARTBEAT_MS,
   maxBufferSize = DEFAULT_MAX_BUFFER,
   maxBufferedAmount = DEFAULT_MAX_BUFFERED_AMOUNT,
+  maxPayload = 64 * 1024,
+  matchExists = null,
 } = {}) {
-  const wss = new WebSocketServer({ server, path });
+  const wss = new WebSocketServer({ server, path, maxPayload });
   const rooms = new Map(); // matchId -> Set<clientState>
 
   function removeClient(client) {
@@ -187,6 +189,10 @@ export function createWsHub({
     const matchId = url.searchParams.get('matchId')?.trim();
     if (!matchId) {
       ws.close(1008, 'Missing matchId');
+      return;
+    }
+    if (typeof matchExists === 'function' && !matchExists(matchId)) {
+      ws.close(1008, 'Unknown match');
       return;
     }
 

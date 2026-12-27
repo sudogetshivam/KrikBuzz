@@ -1,4 +1,5 @@
 import { calcRunRate, formatOvers, getActiveInnings } from '../engine/scoring.js';
+import { ballsText, pluralize, runsText } from './format.js';
 import { ALLOWED_INTENTS, intentSchema } from './guardrails.js';
 
 function getAllPlayers(state) {
@@ -28,6 +29,56 @@ export function findMatchingPlayer(query, players) {
     return pl.includes(q) || q.includes(pl) || pl.split(' ').some((part) => part === q);
   });
   return partial || null;
+}
+
+function aggregateBattingByPlayer(state) {
+  const byPlayer = new Map();
+  (state.innings || []).forEach((inningsState, index) => {
+    for (const b of Object.values(inningsState.battingStats || {})) {
+      if (!b?.name) continue;
+      const hasBatted =
+        (b.balls || 0) > 0 ||
+        (b.runs || 0) > 0 ||
+        Boolean(b.out) ||
+        (b.dismissal && b.dismissal !== 'not out' && b.dismissal !== null);
+      if (!hasBatted) continue;
+
+      if (!byPlayer.has(b.name)) {
+        byPlayer.set(b.name, {
+          name: b.name,
+          runs: 0,
+          balls: 0,
+          fours: 0,
+          sixes: 0,
+          innings: [],
+        });
+      }
+      const total = byPlayer.get(b.name);
+      total.runs += b.runs || 0;
+      total.balls += b.balls || 0;
+      total.fours += b.fours || 0;
+      total.sixes += b.sixes || 0;
+      total.innings.push({
+        number: index + 1,
+        runs: b.runs || 0,
+        balls: b.balls || 0,
+      });
+    }
+  });
+  return byPlayer;
+}
+
+function describeBattingScope(stats) {
+  if (stats.innings.length === 1) {
+    return `in innings ${stats.innings[0].number}`;
+  }
+  const breakdown = stats.innings
+    .map(
+      (inn) =>
+        `innings ${inn.number}: ${runsText(inn.runs)} off ${ballsText(inn.balls)}`
+    )
+    .join('; ');
+  return `across the match (${breakdown})`;
 }
 
 export function classifyIntentByKeyword(question, players = []) {
@@ -110,7 +161,7 @@ export async function answerMatchQuestion(
   if (adapter?.enabled) {
     try {
       const raw = await adapter.generate({
-        priority: 'high',
+        priority: 'ask',
         timeoutMs,
         temperature: 0,
         system:
@@ -123,9 +174,14 @@ export async function answerMatchQuestion(
       if (parsed) {
         classified = parsed;
         source = 'ai_intent';
+      } else {
+        console.warn('[ask] LLM returned an invalid intent JSON; falling back to keyword matching');
       }
-    } catch {
+    } catch (err) {
       // Fall back to keyword intent matching
+      console.warn(
+        `[ask] LLM intent mapping failed (${err?.code || err?.message || 'unknown error'}); falling back to keyword matching`
+      );
     }
   }
 
@@ -156,7 +212,7 @@ export async function answerMatchQuestion(
   if (intent === 'run_rate') {
     const rr = calcRunRate(inn.runs, inn.legalBalls);
     return {
-      answer: `Current run rate for ${inn.battingTeam} is ${rr} (${inn.runs} runs in ${formatOvers(inn.legalBalls)} overs).`,
+      answer: `Current run rate for ${inn.battingTeam} is ${rr} (${runsText(inn.runs)} in ${formatOvers(inn.legalBalls)} overs).`,
       intent,
       source,
     };
@@ -214,17 +270,17 @@ export async function answerMatchQuestion(
   }
 
   if (intent === 'top_scorer') {
-    const batters = Object.values(inn.battingStats || {});
+    const batters = Array.from(aggregateBattingByPlayer(state).values());
     const top = batters.sort((a, b) => b.runs - a.runs || a.balls - b.balls)[0];
-    if (!top || (top.runs === 0 && top.balls === 0)) {
+    if (!top || top.runs === 0) {
       return {
-        answer: 'No batter has scored yet in this innings.',
+        answer: 'No batter has scored yet in this match.',
         intent,
         source,
       };
     }
     return {
-      answer: `${top.name} is the top scorer with ${top.runs} runs off ${top.balls} balls.`,
+      answer: `${top.name} is the top scorer with ${runsText(top.runs)} off ${ballsText(top.balls)} ${describeBattingScope(top)}.`,
       intent,
       source,
     };
@@ -241,18 +297,16 @@ export async function answerMatchQuestion(
         source,
       };
     }
-    for (const candidateInn of [...state.innings].reverse()) {
-      const b = candidateInn.battingStats?.[matched];
-      if (b && (b.balls > 0 || b.runs > 0 || b.dismissal)) {
-        return {
-          answer: `${matched} has ${b.runs} run${b.runs === 1 ? '' : 's'} off ${b.balls} ball${b.balls === 1 ? '' : 's'} (${b.fours} fours, ${b.sixes} sixes).`,
-          intent,
-          source,
-        };
-      }
+    const stats = aggregateBattingByPlayer(state).get(matched);
+    if (!stats) {
+      return {
+        answer: `${matched} has not batted yet.`,
+        intent,
+        source,
+      };
     }
     return {
-      answer: `${matched} has not batted yet.`,
+      answer: `${matched} has ${runsText(stats.runs)} off ${ballsText(stats.balls)} ${describeBattingScope(stats)} (${pluralize(stats.fours, 'four')}, ${pluralize(stats.sixes, 'six', 'sixes')}).`,
       intent,
       source,
     };

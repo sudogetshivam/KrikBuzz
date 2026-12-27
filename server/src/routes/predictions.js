@@ -25,6 +25,25 @@ export function createPredictionRouter({ env, predictionService }) {
     }
   });
 
+  router.get(
+    '/matches/:id/predictions/me',
+    requireAuth(env),
+    async (req, res, next) => {
+      try {
+        const predictions = await predictionService.getUserPredictions({
+          matchId: req.params.id,
+          userId: req.user.id,
+        });
+        return res.json({ predictions });
+      } catch (err) {
+        if (err instanceof PredictionError) {
+          return res.status(err.status).json({ error: err.message });
+        }
+        return next(err);
+      }
+    }
+  );
+
   router.post(
     '/matches/:id/predictions',
     requireAuth(env),

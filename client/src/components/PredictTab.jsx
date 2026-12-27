@@ -18,6 +18,7 @@ export default function PredictTab({
   const [windowInfo, setWindowInfo] = useState(liveWindow || null);
   const [leaderboard, setLeaderboard] = useState(liveLeaderboard || []);
   const [selectedBucket, setSelectedBucket] = useState(null);
+  const [pendingBucket, setPendingBucket] = useState(null);
   const [myPredictions, setMyPredictions] = useState({}); // key: `${cycle}-${innings}-${over}`
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -41,6 +42,30 @@ export default function PredictTab({
     }
   }, [matchId]);
 
+  const loadMyPredictions = useCallback(
+    async (authToken = token) => {
+      if (!authToken) return;
+      try {
+        const data = await apiFetch(
+          `/api/matches/${encodeURIComponent(matchId)}/predictions/me`,
+          { token: authToken }
+        );
+        const list = Array.isArray(data?.predictions) ? data.predictions : [];
+        if (list.length === 0) return;
+        setMyPredictions((prev) => {
+          const next = { ...prev };
+          for (const p of list) {
+            next[`${p.cycle}-${p.innings}-${p.over}`] = p;
+          }
+          return next;
+        });
+      } catch {
+        // Non-fatal: picks still live in local state for this session.
+      }
+    },
+    [matchId, token]
+  );
+
   useEffect(() => {
     fetchData();
   }, [fetchData]);
@@ -56,6 +81,20 @@ export default function PredictTab({
   const windowKey = windowInfo
     ? `${windowInfo.cycle}-${windowInfo.innings}-${windowInfo.over}`
     : null;
+
+  // Clear user-specific state on logout; reload picks (with scored results) on
+  // login, window change, or leaderboard update (scoring broadcast).
+  useEffect(() => {
+    if (!token) {
+      setMyPredictions({});
+      setPendingBucket(null);
+    }
+  }, [token]);
+
+  useEffect(() => {
+    if (token) loadMyPredictions(token);
+  }, [token, windowKey, liveLeaderboard, loadMyPredictions]);
+
   const activePrediction = windowKey ? myPredictions[windowKey] : null;
 
   const submitWithToken = async (authToken, bucketOverride = null) => {
@@ -80,26 +119,46 @@ export default function PredictTab({
       if (data?.prediction) {
         const key = `${data.prediction.cycle}-${data.prediction.innings}-${data.prediction.over}`;
         setMyPredictions((prev) => ({ ...prev, [key]: data.prediction }));
+        setSelectedBucket(null);
       }
     } catch (err) {
+      if (err.status === 409) {
+        // Window changed or already predicted: sync the authoritative state.
+        await loadMyPredictions(authToken);
+      }
       setSubmitError(err.message || 'Could not submit prediction');
     } finally {
       setSubmitting(false);
     }
   };
 
+  // Resume a pick the user tried to lock before signing in.
+  useEffect(() => {
+    if (!isAuthenticated || !token || !pendingBucket || !windowInfo) return;
+    const bucket = pendingBucket;
+    setPendingBucket(null);
+    submitWithToken(token, bucket);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAuthenticated, token, pendingBucket, windowInfo]);
+
   const handleSubmit = () => {
     if (!selectedBucket || !windowInfo) return;
     if (!isAuthenticated) {
-      onRequireLogin?.(() => {
-        // After login, user returns directly to the Predict tab with their pick preserved
-      });
+      setPendingBucket(selectedBucket);
+      onRequireLogin?.();
       return;
     }
     submitWithToken(token);
   };
 
-  const recentResults = Object.values(myPredictions).slice(-5).reverse();
+  const recentResults = Object.values(myPredictions)
+    .sort(
+      (a, b) =>
+        (b.cycle || 0) - (a.cycle || 0) ||
+        (b.innings || 0) - (a.innings || 0) ||
+        (b.over || 0) - (a.over || 0)
+    )
+    .slice(0, 5);
 
   return (
     <div className="space-y-4">
@@ -139,7 +198,7 @@ export default function PredictTab({
             </p>
             <p className="mt-1 text-xs text-slate-400">
               {activePrediction.status === 'scored'
-                ? `Result: ${activePrediction.actualRuns} runs (+${activePrediction.points} pts)`
+                ? `Result: ${activePrediction.actualRuns} ${activePrediction.actualRuns === 1 ? 'run' : 'runs'} (+${activePrediction.points} pts)`
                 : activePrediction.status === 'void'
                   ? 'Over voided (0 pts)'
                   : 'Locked — waiting for over to complete.'}
@@ -155,6 +214,7 @@ export default function PredictTab({
                     key={b.id}
                     type="button"
                     disabled={!windowInfo || submitting}
+                    aria-pressed={selected}
                     onClick={() => setSelectedBucket(b.id)}
                     className={`min-h-[44px] rounded-lg border text-xs font-semibold transition-colors ${
                       selected
@@ -171,6 +231,13 @@ export default function PredictTab({
             {submitError && (
               <p className="mt-2 rounded-lg bg-rose-500/15 px-3 py-2 text-xs text-rose-300" role="alert">
                 {submitError}
+              </p>
+            )}
+
+            {pendingBucket && (
+              <p className="mt-2 rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                Sign in to lock your pick ({pendingBucket} runs) — it will be submitted
+                automatically.
               </p>
             )}
 
@@ -215,7 +282,7 @@ export default function PredictTab({
                   }`}
                 >
                   {p.status === 'scored'
-                    ? `+${p.points} pts`
+                    ? `+${p.points} pts${p.actualRuns !== null && p.actualRuns !== undefined ? ` (${p.actualRuns} ${p.actualRuns === 1 ? 'run' : 'runs'})` : ''}`
                     : p.status === 'void'
                       ? 'Void'
                       : 'Pending'}

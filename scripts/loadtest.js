@@ -4,16 +4,34 @@
  * Usage:
  *   node scripts/loadtest.js [wsUrl] [durationSeconds] [clientCount]
  *
- * Example (local):
- *   node scripts/loadtest.js ws://localhost:4000/ws?matchId=demo 30 50
+ * Example (local, 3-minute minimum):
+ *   node scripts/loadtest.js ws://localhost:4000/ws?matchId=demo 185 50
  *
  * Example (live Render):
- *   node scripts/loadtest.js wss://<your-app>.onrender.com/ws?matchId=demo 30 50
+ *   node scripts/loadtest.js wss://<your-app>.onrender.com/ws?matchId=demo 185 50
+ *
+ * Latency is measured ONLY for live ball broadcasts (messages carrying the
+ * server-generated `sentAt` timestamp). Replayed balls from MongoDB (`createdAt`
+ * but no `sentAt`) are reported separately and excluded from live latency.
+ *
+ * The run defaults to 180s and refuses shorter durations unless
+ * LOADTEST_ALLOW_SHORT=1 (intended only for a quick local smoke check).
  */
 import WebSocket from 'ws';
+import {
+  classifyBallMessage,
+  MIN_LOADTEST_DURATION_SEC,
+  percentile,
+  resolveLoadTestDuration,
+} from './loadtest-lib.js';
 
-const targetUrl = process.argv[2] || process.env.TARGET_URL || 'ws://localhost:4000/ws?matchId=demo';
-const durationSec = Number(process.argv[3] || process.env.DURATION_SEC || 25);
+const targetUrl =
+  process.argv[2] || process.env.TARGET_URL || 'ws://localhost:4000/ws?matchId=demo';
+const durationArg =
+  process.argv[3] || process.env.DURATION_SEC || String(MIN_LOADTEST_DURATION_SEC);
+const { durationSec, requestedSec, clamped } = resolveLoadTestDuration(durationArg, {
+  allowShort: process.env.LOADTEST_ALLOW_SHORT === '1',
+});
 const clientCount = Number(process.argv[4] || process.env.CLIENTS || 50);
 const disconnectFraction = Number(process.env.DISCONNECT_FRACTION || 0.3);
 
@@ -27,14 +45,12 @@ function withSince(urlStr, sinceSeq) {
   return url.toString();
 }
 
-function percentile(values, p) {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const idx = Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1);
-  return sorted[Math.max(0, idx)];
-}
-
 async function run() {
+  if (clamped) {
+    console.log(
+      `[loadtest] Requested ${requestedSec}s is below the ${MIN_LOADTEST_DURATION_SEC}s minimum; running ${durationSec}s instead.`
+    );
+  }
   console.log(
     `[loadtest] Opening ${clientCount} clients -> ${targetUrl} for ${durationSec}s (disconnect ${Math.round(
       disconnectFraction * 100
@@ -43,7 +59,12 @@ async function run() {
 
   const clients = [];
   const globalSeqs = new Set();
-  const latencies = [];
+  const liveSeqs = new Set();
+  const replaySeqs = new Set();
+  const liveLatencies = [];
+  const replayAges = [];
+  let liveMessages = 0;
+  let replayMessages = 0;
   let totalErrors = 0;
   let totalReconnects = 0;
   let stopped = false;
@@ -63,7 +84,8 @@ async function run() {
         return;
       }
 
-      if (msg?.type !== 'ball' || typeof msg.seq !== 'number') return;
+      const sample = classifyBallMessage(msg, now);
+      if (sample.kind === 'other') return;
 
       const seq = msg.seq;
       globalSeqs.add(seq);
@@ -85,20 +107,18 @@ async function run() {
         state.lastSeq = seq;
       }
 
-      // Compute delivery latency when the server includes a timestamp.
-      const sentAt =
-        typeof msg.sentAt === 'number'
-          ? msg.sentAt
-          : typeof msg.ts === 'number'
-            ? msg.ts
-            : typeof msg.createdAt === 'string'
-              ? Date.parse(msg.createdAt)
-              : null;
-
-      if (sentAt && Number.isFinite(sentAt)) {
-        const diff = now - sentAt;
-        if (diff >= 0 && diff < 60_000) {
-          latencies.push(diff);
+      if (sample.kind === 'live') {
+        liveMessages += 1;
+        liveSeqs.add(seq);
+        if (typeof sample.latencyMs === 'number') {
+          liveLatencies.push(sample.latencyMs);
+        }
+      } else {
+        // Replay from MongoDB: reported separately, never in live latency.
+        replayMessages += 1;
+        replaySeqs.add(seq);
+        if (typeof sample.ageMs === 'number') {
+          replayAges.push(sample.ageMs);
         }
       }
     });
@@ -146,14 +166,17 @@ async function run() {
         c.ws.close(1000, 'Simulated drop');
       }
     }
-  }, Math.floor((durationSec * 1000) * 0.35));
+  }, Math.floor(durationSec * 1000 * 0.35));
 
   await new Promise((resolve) => setTimeout(resolve, durationSec * 1000));
   clearTimeout(chaosTimer);
   stopped = true;
 
   for (const c of clients) {
-    if (c.ws && (c.ws.readyState === WebSocket.OPEN || c.ws.readyState === WebSocket.CONNECTING)) {
+    if (
+      c.ws &&
+      (c.ws.readyState === WebSocket.OPEN || c.ws.readyState === WebSocket.CONNECTING)
+    ) {
       c.ws.close();
     }
   }
@@ -174,24 +197,45 @@ async function run() {
     }
   }
 
-  const p50 = percentile(latencies, 50);
-  const p95 = percentile(latencies, 95);
-  const max = percentile(latencies, 100);
+  const liveP50 = percentile(liveLatencies, 50);
+  const liveP95 = percentile(liveLatencies, 95);
+  const liveMax = percentile(liveLatencies, 100);
+  const replayAgeP50 = percentile(replayAges, 50);
+  const replayAgeP95 = percentile(replayAges, 95);
+  const replayAgeMax = percentile(replayAges, 100);
 
   console.log('\n--- Load Test Report ---');
-  console.log(`Clients:        ${clientCount}`);
-  console.log(`Reconnects:     ${totalReconnects}`);
-  console.log(`Unique balls:   ${sortedGlobal.length}`);
-  console.log(`Missed:         ${totalMissed}`);
-  console.log(`Duplicates:     ${totalDuplicates}`);
-  console.log(`Out-of-order:   ${totalOutOfOrder}`);
-  console.log(`Errors:         ${totalErrors}`);
-  if (p95 !== null) {
-    console.log(`Latency p50:    ${p50} ms`);
-    console.log(`Latency p95:    ${p95} ms`);
-    console.log(`Latency max:    ${max} ms`);
+  console.log(`Duration:          ${durationSec}s`);
+  console.log(`Clients:           ${clientCount}`);
+  console.log(`Reconnects:        ${totalReconnects}`);
+  console.log(
+    `Unique balls:      ${sortedGlobal.length} (live seqs: ${liveSeqs.size}, replay-only seqs: ${[...replaySeqs].filter((s) => !liveSeqs.has(s)).length})`
+  );
+  console.log(`Live messages:     ${liveMessages} (measured for latency)`);
+  console.log(`Replay messages:   ${replayMessages} (excluded from live latency)`);
+  console.log(`Missed:            ${totalMissed}`);
+  console.log(`Duplicates:        ${totalDuplicates}`);
+  console.log(`Out-of-order:      ${totalOutOfOrder}`);
+  console.log(`Errors:            ${totalErrors}`);
+  if (liveP95 !== null) {
+    console.log(`Live latency p50:  ${liveP50} ms`);
+    console.log(`Live latency p95:  ${liveP95} ms`);
+    console.log(`Live latency max:  ${liveMax} ms`);
   } else {
-    console.log('Latency p95:    n/a (balls did not include sentAt/ts/createdAt)');
+    console.log(
+      'Live latency p95:  n/a (no live ball broadcasts with sentAt were received)'
+    );
+  }
+  if (replayMessages > 0) {
+    console.log(
+      `Replay age p50:    ${replayAgeP50 === null ? 'n/a' : `${replayAgeP50} ms`} (createdAt -> delivery, informational)`
+    );
+    console.log(
+      `Replay age p95:    ${replayAgeP95 === null ? 'n/a' : `${replayAgeP95} ms`}`
+    );
+    console.log(
+      `Replay age max:    ${replayAgeMax === null ? 'n/a' : `${replayAgeMax} ms`}`
+    );
   }
 
   const failed = totalMissed > 0 || totalDuplicates > 0 || totalOutOfOrder > 0;

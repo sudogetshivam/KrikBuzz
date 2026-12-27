@@ -10,6 +10,7 @@ export function createMatchesRouter({
   env,
   simulators,
   ballRepo,
+  summaryRepo,
 }) {
   const router = express.Router();
 
@@ -40,6 +41,21 @@ export function createMatchesRouter({
       snapshot: summary.snapshot,
       scorecard: summary.scorecard,
     });
+  });
+
+  router.get('/matches/:id/summaries', async (req, res, next) => {
+    try {
+      if (!getSim(req.params.id)) {
+        return res.status(404).json({ error: 'Match not found' });
+      }
+      const summaries =
+        summaryRepo && typeof summaryRepo.listByMatch === 'function'
+          ? await summaryRepo.listByMatch(req.params.id)
+          : [];
+      return res.json({ summaries });
+    } catch (err) {
+      return next(err);
+    }
   });
 
   router.get('/matches/:id/balls', async (req, res, next) => {

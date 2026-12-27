@@ -1,3 +1,21 @@
+export const DEFAULT_MAX_BALLS = 300;
+
+/**
+ * Initial HTTP catch-up cursor. With a bounded client window, request only the
+ * most recent `maxBalls` instead of replaying from seq 0 as history grows.
+ */
+export function computeInitialBallsSince(latestSeq, maxBalls = DEFAULT_MAX_BALLS) {
+  const seq = Number(latestSeq);
+  const cap = Number.isFinite(Number(maxBalls)) ? Math.max(0, Math.floor(Number(maxBalls))) : 0;
+  if (!Number.isFinite(seq) || seq <= 0) return 0;
+  return Math.max(0, Math.floor(seq) - cap);
+}
+
+export function buildBallsUrl(matchId, sinceSeq) {
+  const since = Math.max(0, Math.floor(Number(sinceSeq) || 0));
+  return `/api/matches/${encodeURIComponent(matchId)}/balls?since=${since}`;
+}
+
 export function computeBackoffMs(attempt, rng = Math.random) {
   const base = Math.min(15_000, 1000 * Math.pow(2, Math.min(attempt, 5)));
   const jitter = Math.floor(rng() * 500);
@@ -18,7 +36,7 @@ export function buildWsUrl(matchId, sinceSeq = null, locationObj = window.locati
  * Merge incoming balls into an existing descending (newest-first) list,
  * deduplicating by `seq` and keeping strict descending order.
  */
-export function mergeBallsDescending(existing, incoming) {
+export function mergeBallsDescending(existing, incoming, limit = Infinity) {
   const bySeq = new Map();
   for (const b of existing) {
     if (typeof b?.seq === 'number') bySeq.set(b.seq, b);
@@ -35,7 +53,8 @@ export function mergeBallsDescending(existing, incoming) {
     }
   }
   const merged = Array.from(bySeq.values()).sort((a, b) => b.seq - a.seq);
-  return { balls: merged, addedCount };
+  const capped = Number.isFinite(limit) && limit >= 0 ? merged.slice(0, limit) : merged;
+  return { balls: capped, addedCount };
 }
 
 /**

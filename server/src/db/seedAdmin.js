@@ -18,8 +18,17 @@ export async function seedAdmin(env) {
   const existing = await User.findOne({ email });
 
   if (existing) {
+    let changed = false;
     if (existing.role !== 'admin') {
       existing.role = 'admin';
+      changed = true;
+    }
+    const passwordMatches = await bcrypt.compare(env.ADMIN_PASSWORD, existing.passwordHash);
+    if (!passwordMatches) {
+      existing.passwordHash = await bcrypt.hash(env.ADMIN_PASSWORD, BCRYPT_ROUNDS);
+      changed = true;
+    }
+    if (changed) {
       await existing.save();
     }
     return { seeded: true, email, created: false };

@@ -16,10 +16,12 @@
     "helmet": "^8.1.0",
     "jsonwebtoken": "^9.0.2",
     "mongoose": "^8.12.1",
+    "supports-color": "^8.1.1",
     "ws": "^8.18.1",
     "zod": "^3.24.2"
   },
   "devDependencies": {
+    "jsdom": "^29.1.1",
     "mongodb-memory-server": "^10.1.4",
     "supertest": "^7.0.0",
     "vitest": "^3.0.8"

@@ -84,6 +84,15 @@ export function createMatchSimulator({
   let timer = null;
   let queueTail = Promise.resolve();
   const overRuns = new Map(); // `${cycle}-${innings}-${over}` -> total runs
+  let lastWindowKey = null;
+
+  function announceWindow(win) {
+    if (!win) return;
+    const key = `${win.cycle}-${win.innings}-${win.over}`;
+    if (key === lastWindowKey) return;
+    lastWindowKey = key;
+    onPredictionWindow(matchId, win);
+  }
 
   function trackOverRuns(ball) {
     const key = `${ball.cycle}-${ball.innings}-${ball.over}`;
@@ -110,13 +119,69 @@ export function createMatchSimulator({
       { cycle: matchDoc.cycle, seq: 0 }
     );
 
+    const completedOvers = [];
+    const completedInnings = [];
+
     for (const b of cycleBalls) {
+      const prevInnings = rebuilt.currentInnings;
+      const prevCycle = rebuilt.cycle;
+      const prevOverCount = rebuilt.innings[prevInnings - 1]?.legalBalls ?? 0;
+      const prevOver = Math.floor(prevOverCount / 6) + 1;
+
       trackOverRuns(b);
       rebuilt = applyBall(rebuilt, b);
+
+      const innAfter = rebuilt.innings[prevInnings - 1];
+      const overEnded =
+        innAfter &&
+        (innAfter.completed || Math.floor(innAfter.legalBalls / 6) + 1 > prevOver);
+
+      if (overEnded) {
+        const key = `${prevCycle}-${prevInnings}-${prevOver}`;
+        completedOvers.push({
+          matchId,
+          cycle: prevCycle,
+          innings: prevInnings,
+          over: prevOver,
+          actualRuns: overRuns.get(key) || 0,
+          inningsCompleted: Boolean(innAfter.completed),
+        });
+        if (innAfter.completed) {
+          completedInnings.push({
+            matchId,
+            cycle: prevCycle,
+            innings: prevInnings,
+            inningsState: innAfter,
+          });
+        }
+      }
     }
 
     rebuilt.seq = Math.max(globalSeq, rebuilt.seq);
     state = rebuilt;
+    const bootWindow = getPredictionWindow(state);
+    lastWindowKey = bootWindow
+      ? `${bootWindow.cycle}-${bootWindow.innings}-${bootWindow.over}`
+      : null;
+
+    // Reconcile over/innings completion hooks after a crash/restart so any open
+    // predictions for overs that finished just before the crash are scored/voided
+    // (both hooks are idempotent).
+    for (const ov of completedOvers) {
+      try {
+        await onOverComplete(ov);
+      } catch (err) {
+        console.error('[sim] boot reconcile over error:', err.message);
+      }
+    }
+    for (const inn of completedInnings) {
+      try {
+        await onInningsComplete({ ...inn, reconcile: true });
+      } catch (err) {
+        console.error('[sim] boot reconcile innings error:', err.message);
+      }
+    }
+
     return state;
   }
 
@@ -130,7 +195,7 @@ export function createMatchSimulator({
         { _id: state.matchId, teams: state.teams },
         { cycle: nextCycle, seq: prevSeq }
       );
-      onPredictionWindow(matchId, getPredictionWindow(state));
+      announceWindow(getPredictionWindow(state));
     }
 
     const prevInnings = state.currentInnings;
@@ -163,10 +228,7 @@ export function createMatchSimulator({
     };
     broadcast(matchId, wsPayload);
 
-    const win = getPredictionWindow(state);
-    if (win) {
-      onPredictionWindow(matchId, win);
-    }
+    announceWindow(getPredictionWindow(state));
 
     // Notify over / innings completion hooks (errors never stop simulator)
     const innAfter = state.innings[prevInnings - 1];
@@ -234,10 +296,7 @@ export function createMatchSimulator({
         console.error('[sim] onRestart error:', err.message);
       }
 
-      const win = getPredictionWindow(state);
-      if (win) {
-        onPredictionWindow(matchId, win);
-      }
+      announceWindow(getPredictionWindow(state));
 
       return {
         snapshot: getScoreSnapshot(state),

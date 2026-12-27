@@ -1,4 +1,5 @@
 import { formatOvers } from '../engine/scoring.js';
+import { ballsText, runsText } from './format.js';
 import { hasOnlyAllowedNumbers } from './guardrails.js';
 
 /**
@@ -14,7 +15,7 @@ export function computeInningsHighlights(inningsState) {
   const topBatter = batters.sort((a, b) => b.runs - a.runs || a.balls - b.balls)[0];
   const h2 =
     topBatter && topBatter.runs > 0
-      ? `Top scorer: ${topBatter.name} with ${topBatter.runs} runs off ${topBatter.balls} balls.`
+      ? `Top scorer: ${topBatter.name} with ${runsText(topBatter.runs)} off ${ballsText(topBatter.balls)}.`
       : `Extras contributed ${inningsState.extras?.total ?? 0} runs in the innings.`;
 
   const bowlers = Object.values(inningsState.bowlingStats || {});
@@ -55,7 +56,8 @@ export async function generateInningsSummary({
 
   try {
     const worded = await adapter.generate({
-      priority: 'low',
+      // Priority order: moderation > ask > summary > commentary.
+      priority: 'summary',
       timeoutMs,
       temperature: 0.3,
       system:
@@ -65,6 +67,9 @@ export async function generateInningsSummary({
     });
 
     if (!worded || !hasOnlyAllowedNumbers(worded, allowedNumbers)) {
+      console.warn(
+        `[summary] rejected LLM summary innings=${innings}: reason=${!worded ? 'empty' : 'number_guardrail'}`
+      );
       return {
         matchId,
         cycle,
@@ -83,7 +88,18 @@ export async function generateInningsSummary({
       highlights,
       source: 'ai',
     };
-  } catch {
+  } catch (err) {
+    const code = err?.code || 'LLM_ERROR';
+    const retryable = code === 'LLM_HTTP_429' || code === 'LLM_RATE_LIMITED';
+    const retryAfterMs = Number.isFinite(err?.retryAfterMs)
+      ? Math.max(0, err.retryAfterMs)
+      : retryable
+        ? 5000
+        : undefined;
+    console.warn(
+      `[summary] LLM failed innings=${innings}: ${err?.message || code}; using template` +
+        (retryable ? ` (will retry once after ${retryAfterMs}ms)` : '')
+    );
     return {
       matchId,
       cycle,
@@ -91,6 +107,19 @@ export async function generateInningsSummary({
       text: templateText,
       highlights,
       source: 'template',
+      ...(retryable ? { retryable: true, retryAfterMs, errorCode: code } : { errorCode: code }),
     };
   }
+}
+
+/** Only the fields persisted/broadcast for an innings summary. */
+export function toPublicSummary(summary) {
+  return {
+    matchId: summary.matchId,
+    cycle: summary.cycle,
+    innings: summary.innings,
+    text: summary.text,
+    highlights: summary.highlights,
+    source: summary.source,
+  };
 }

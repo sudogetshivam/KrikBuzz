@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import AskTab from './components/AskTab.jsx';
 import AuthModal from './components/AuthModal.jsx';
 import BallFeed from './components/BallFeed.jsx';
@@ -6,6 +6,9 @@ import ChatTab from './components/ChatTab.jsx';
 import PredictTab from './components/PredictTab.jsx';
 import Scorecard from './components/Scorecard.jsx';
 import Scoreboard from './components/Scoreboard.jsx';
+import SummaryCard from './components/SummaryCard.jsx';
+import { apiFetch } from './lib/api.js';
+import { formatOfflineSavedAt } from './lib/offlineSnapshot.js';
 import { useAuth } from './hooks/useAuth.js';
 import { useMatchSocket } from './hooks/useMatchSocket.js';
 
@@ -17,13 +20,20 @@ const TABS = [
   { id: 'ask', label: 'Ask' },
 ];
 
+function summaryKey(s) {
+  return `${s.cycle}-${s.innings}`;
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('live');
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [liveWindow, setLiveWindow] = useState(null);
   const [liveLeaderboard, setLiveLeaderboard] = useState(null);
   const [incomingChat, setIncomingChat] = useState(null);
+  const [summaries, setSummaries] = useState([]);
   const pendingActionRef = useRef(null);
+  const initialOfflineHandledRef = useRef(false);
+  const tabRefs = useRef([]);
 
   const handleWsEvent = useCallback((msg) => {
     if (msg?.type === 'prediction_window' && msg.window) {
@@ -32,7 +42,32 @@ export default function App() {
       setLiveLeaderboard(msg.leaderboard);
     } else if (msg?.type === 'chat' && msg.message) {
       setIncomingChat(msg.message);
+    } else if (msg?.type === 'summary' && msg.summary) {
+      const next = msg.summary;
+      setSummaries((prev) => {
+        const key = summaryKey(next);
+        const exists = prev.some((s) => summaryKey(s) === key);
+        if (!exists) return [...prev, next];
+        // A rate-limited summary may be retried later; replace the template
+        // version with the retried AI version instead of ignoring it.
+        return prev.map((s) => (summaryKey(s) === key ? next : s));
+      });
     }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch('/api/matches/demo/summaries')
+      .then((data) => {
+        if (cancelled) return;
+        if (Array.isArray(data?.summaries)) setSummaries(data.summaries);
+      })
+      .catch(() => {
+        // Summaries are optional; ignore if unavailable.
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const { user, token, isAuthenticated, login, signup, logout } = useAuth();
@@ -40,6 +75,8 @@ export default function App() {
     balls,
     snapshot,
     scorecard,
+    offlineStale,
+    offlineSavedAt,
     connectionStatus,
     catchingUpCount,
     loading,
@@ -48,6 +85,14 @@ export default function App() {
     retry,
     refreshMatch,
   } = useMatchSocket('demo', { onEvent: handleWsEvent });
+
+  useEffect(() => {
+    if (initialOfflineHandledRef.current || loading) return;
+    initialOfflineHandledRef.current = true;
+    if (offlineStale && activeTab === 'live' && balls.length === 0) {
+      setActiveTab('scorecard');
+    }
+  }, [activeTab, balls.length, loading, offlineStale]);
 
   const handleOpenAuth = useCallback((pendingAction = null) => {
     pendingActionRef.current = pendingAction;
@@ -62,6 +107,10 @@ export default function App() {
     }
   }, []);
 
+  const handleCloseAuth = useCallback(() => {
+    setAuthModalOpen(false);
+  }, []);
+
   const handleTabSelect = (tabId) => {
     setActiveTab(tabId);
     if (tabId === 'scorecard') {
@@ -70,18 +119,22 @@ export default function App() {
   };
 
   const handleTabKeyDown = (e, idx) => {
-    if (e.key === 'ArrowRight') {
-      e.preventDefault();
-      handleTabSelect(TABS[(idx + 1) % TABS.length].id);
-    } else if (e.key === 'ArrowLeft') {
-      e.preventDefault();
-      handleTabSelect(TABS[(idx - 1 + TABS.length) % TABS.length].id);
-    }
+    let nextIdx = null;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % TABS.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + TABS.length) % TABS.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = TABS.length - 1;
+    if (nextIdx === null) return;
+
+    e.preventDefault();
+    handleTabSelect(TABS[nextIdx].id);
+    // Roving tabindex: keep keyboard focus on the selected tab.
+    tabRefs.current[nextIdx]?.focus();
   };
 
   const requireLoginThen = (action) => {
     if (isAuthenticated) {
-      action(user);
+      action?.(user);
     } else {
       handleOpenAuth(action);
     }
@@ -93,6 +146,7 @@ export default function App() {
         {announcement}
       </div>
 
+      <div inert={authModalOpen ? true : undefined}>
       <Scoreboard
         snapshot={snapshot}
         connectionStatus={connectionStatus}
@@ -103,8 +157,36 @@ export default function App() {
       />
 
       <main className="mx-auto max-w-2xl px-4 py-4">
+        {offlineStale && (
+          <div
+            role="status"
+            className="mb-3 flex items-start gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200"
+          >
+            <span
+              aria-hidden="true"
+              className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-amber-500/20 font-bold text-amber-200"
+            >
+              !
+            </span>
+            <div>
+              <p className="font-semibold text-amber-100">
+                Offline — showing last saved scorecard (stale)
+              </p>
+              <p className="mt-0.5">
+                Last updated {formatOfflineSavedAt(offlineSavedAt)}. Live
+                updates will resume automatically when you reconnect.
+              </p>
+            </div>
+          </div>
+        )}
+
         {activeTab === 'live' && (
-          <section aria-labelledby="tab-live">
+          <section
+            id="panel-live"
+            role="tabpanel"
+            aria-labelledby="tab-live"
+          >
+            <SummaryCard summaries={summaries} />
             <BallFeed
               balls={balls}
               loading={loading}
@@ -115,18 +197,28 @@ export default function App() {
         )}
 
         {activeTab === 'scorecard' && (
-          <section aria-labelledby="tab-scorecard">
+          <section
+            id="panel-scorecard"
+            role="tabpanel"
+            aria-labelledby="tab-scorecard"
+          >
             <Scorecard
               scorecard={scorecard}
               loading={loading}
               error={error}
               onRetry={refreshMatch}
+              stale={offlineStale}
+              cachedAt={offlineSavedAt}
             />
           </section>
         )}
 
         {activeTab === 'predict' && (
-          <section aria-labelledby="tab-predict">
+          <section
+            id="panel-predict"
+            role="tabpanel"
+            aria-labelledby="tab-predict"
+          >
             <PredictTab
               matchId="demo"
               token={token}
@@ -139,7 +231,11 @@ export default function App() {
         )}
 
         {activeTab === 'chat' && (
-          <section aria-labelledby="tab-chat">
+          <section
+            id="panel-chat"
+            role="tabpanel"
+            aria-labelledby="tab-chat"
+          >
             <ChatTab
               matchId="demo"
               token={token}
@@ -151,7 +247,11 @@ export default function App() {
         )}
 
         {activeTab === 'ask' && (
-          <section aria-labelledby="tab-ask">
+          <section
+            id="panel-ask"
+            role="tabpanel"
+            aria-labelledby="tab-ask"
+          >
             <AskTab
               matchId="demo"
               token={token}
@@ -176,9 +276,14 @@ export default function App() {
               <button
                 key={tab.id}
                 id={`tab-${tab.id}`}
+                ref={(el) => {
+                  tabRefs.current[idx] = el;
+                }}
                 role="tab"
                 type="button"
                 aria-selected={selected}
+                aria-controls={`panel-${tab.id}`}
+                tabIndex={selected ? 0 : -1}
                 onClick={() => handleTabSelect(tab.id)}
                 onKeyDown={(e) => handleTabKeyDown(e, idx)}
                 className={`min-h-[48px] text-xs font-semibold transition-colors ${
@@ -193,10 +298,11 @@ export default function App() {
           })}
         </div>
       </nav>
+      </div>
 
       <AuthModal
         open={authModalOpen}
-        onClose={() => setAuthModalOpen(false)}
+        onClose={handleCloseAuth}
         onLogin={login}
         onSignup={signup}
         onSuccess={handleAuthSuccess}

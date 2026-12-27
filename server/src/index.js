@@ -21,7 +21,10 @@ async function main() {
     );
   }
 
-  await connectDb(env.MONGODB_URI);
+  console.log('[db] Connecting to MongoDB...');
+  await connectDb(env.MONGODB_URI, {
+    serverSelectionTimeoutMS: env.MONGODB_SERVER_SELECTION_TIMEOUT_MS,
+  });
   console.log('[db] Connected to MongoDB');
 
   const adminResult = await seedAdmin(env);

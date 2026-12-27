@@ -1,4 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export default function AuthModal({ open, onClose, onLogin, onSignup, onSuccess }) {
   const [mode, setMode] = useState('login');
@@ -7,6 +10,63 @@ export default function AuthModal({ open, onClose, onLogin, onSignup, onSuccess 
   const [name, setName] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const dialogRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) return undefined;
+
+    const trigger = document.activeElement;
+    const dialog = dialogRef.current;
+    const initialFocus =
+      dialog?.querySelector('#auth-email') || dialog?.querySelector(FOCUSABLE_SELECTOR);
+    initialFocus?.focus();
+
+    const getFocusable = () =>
+      dialog
+        ? Array.from(dialog.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+            (el) => !el.hasAttribute('disabled')
+          )
+        : [];
+
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onCloseRef.current?.();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+
+      const items = getFocusable();
+      if (items.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+
+      if (event.shiftKey) {
+        if (active === first || !dialog?.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !dialog?.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown, true);
+      if (trigger && typeof trigger.focus === 'function') {
+        trigger.focus();
+      }
+    };
+  }, [open]);
 
   if (!open) return null;
 
@@ -35,7 +95,10 @@ export default function AuthModal({ open, onClose, onLogin, onSignup, onSuccess 
       aria-modal="true"
       aria-labelledby="auth-modal-title"
     >
-      <div className="w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-900 p-5 shadow-xl">
+      <div
+        ref={dialogRef}
+        className="w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-900 p-5 shadow-xl"
+      >
         <div className="flex items-center justify-between">
           <h2 id="auth-modal-title" className="text-lg font-bold text-white">
             {mode === 'login' ? 'Sign in to Krikbuzz' : 'Create a fan account'}

@@ -22,6 +22,27 @@ export function createApp({
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
   app.use(helmet());
+
+  const allowedOrigins = new Set(
+    String(env?.CORS_ORIGIN || '')
+      .split(',')
+      .map((o) => o.trim())
+      .filter(Boolean)
+  );
+  if (allowedOrigins.size > 0) {
+    app.use((req, res, next) => {
+      const origin = req.headers.origin;
+      if (origin && allowedOrigins.has(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        if (req.method === 'OPTIONS') return res.sendStatus(204);
+      }
+      return next();
+    });
+  }
+
   app.use(express.json({ limit: '100kb' }));
 
   app.get('/api/health', (_req, res) => {

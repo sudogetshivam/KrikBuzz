@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../lib/api.js';
 
 const MAX_LENGTH = 300;
@@ -29,6 +29,7 @@ export default function ChatTab({
   const [sendError, setSendError] = useState('');
   const [sending, setSending] = useState(false);
   const [cooldownSec, setCooldownSec] = useState(0);
+  const pendingSendRef = useRef(false);
 
   const loadHistory = useCallback(async () => {
     setLoading(true);
@@ -62,32 +63,19 @@ export default function ChatTab({
     return () => clearInterval(id);
   }, [cooldownSec]);
 
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    if (cooldownSec > 0) return;
-
-    const trimmed = text.trim();
-    if (!trimmed) return;
-
-    if (!isAuthenticated) {
-      onRequireLogin?.(() => {
-        // User returns to Chat with their draft text intact
-      });
-      return;
-    }
-
+  const sendText = async (authToken, trimmed) => {
     setSending(true);
     setSendError('');
     try {
       const data = await apiFetch(`/api/matches/${encodeURIComponent(matchId)}/chat`, {
         method: 'POST',
-        token,
+        token: authToken,
         body: { text: trimmed },
       });
       if (data?.message) {
         setMessages((prev) => mergeChatMessages(prev, [data.message]));
       }
-      setText('');
+      setText((current) => (current.trim() === trimmed ? '' : current));
     } catch (err) {
       // Keep blocked or failed text inside the input so the user can edit/retry.
       if (err.status === 429) {
@@ -102,6 +90,31 @@ export default function ChatTab({
     } finally {
       setSending(false);
     }
+  };
+
+  // Auto-send the preserved draft after the user signs in.
+  useEffect(() => {
+    if (!isAuthenticated || !token || !pendingSendRef.current) return;
+    pendingSendRef.current = false;
+    const trimmed = text.trim();
+    if (trimmed) sendText(token, trimmed);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAuthenticated, token]);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (cooldownSec > 0) return;
+
+    const trimmed = text.trim();
+    if (!trimmed) return;
+
+    if (!isAuthenticated) {
+      pendingSendRef.current = true;
+      onRequireLogin?.();
+      return;
+    }
+
+    await sendText(token, trimmed);
   };
 
   return (

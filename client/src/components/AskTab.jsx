@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../lib/api.js';
 
 const SUGGESTED_QUESTIONS = [
@@ -20,19 +20,9 @@ export default function AskTab({
   const [history, setHistory] = useState([]);
   const [asking, setAsking] = useState(false);
   const [error, setError] = useState('');
+  const pendingQuestionRef = useRef(null);
 
-  const submitQuestion = async (rawQ) => {
-    const q = String(rawQ ?? question).trim();
-    if (!q) return;
-
-    if (!isAuthenticated) {
-      setQuestion(q);
-      onRequireLogin?.(() => {
-        // Return directly to Ask tab with the selected question ready
-      });
-      return;
-    }
-
+  const askWithToken = async (authToken, q) => {
     setAsking(true);
     setError('');
     try {
@@ -40,7 +30,7 @@ export default function AskTab({
         `/api/matches/${encodeURIComponent(matchId)}/ask`,
         {
           method: 'POST',
-          token,
+          token: authToken,
           body: { question: q },
         }
       );
@@ -48,12 +38,35 @@ export default function AskTab({
         { id: Date.now(), question: q, answer: data?.answer || 'No answer available.' },
         ...prev.slice(0, 9),
       ]);
-      setQuestion('');
+      setQuestion((current) => (current.trim() === q ? '' : current));
     } catch (err) {
       setError(err.message || 'Could not answer that question.');
     } finally {
       setAsking(false);
     }
+  };
+
+  // Resume the question the user asked before signing in.
+  useEffect(() => {
+    if (!isAuthenticated || !token || !pendingQuestionRef.current) return;
+    const q = pendingQuestionRef.current;
+    pendingQuestionRef.current = null;
+    askWithToken(token, q);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAuthenticated, token]);
+
+  const submitQuestion = async (rawQ) => {
+    const q = String(rawQ ?? question).trim();
+    if (!q) return;
+
+    if (!isAuthenticated) {
+      setQuestion(q);
+      pendingQuestionRef.current = q;
+      onRequireLogin?.();
+      return;
+    }
+
+    await askWithToken(token, q);
   };
 
   const handleFormSubmit = (e) => {

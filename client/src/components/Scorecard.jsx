@@ -1,4 +1,38 @@
-export default function Scorecard({ scorecard, loading, error, onRetry }) {
+import { formatOfflineSavedAt } from '../lib/offlineSnapshot.js';
+
+function chipClass(chip) {
+  const c = String(chip);
+  if (c === 'W') return 'bg-rose-500/20 text-rose-300 border-rose-500/40';
+  if (c === '4' || c === '6') return 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40';
+  if (/[A-Za-z]/.test(c)) return 'bg-amber-500/15 text-amber-300 border-amber-500/30';
+  return 'bg-slate-800 text-slate-200 border-slate-700';
+}
+
+function OverChips({ label, chips }) {
+  if (!Array.isArray(chips) || chips.length === 0) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+      <span className="mr-0.5">{label}</span>
+      {chips.map((chip, idx) => (
+        <span
+          key={`${idx}-${chip}`}
+          className={`inline-flex min-w-[22px] items-center justify-center rounded-full border px-1.5 py-0.5 font-semibold tabular-nums ${chipClass(chip)}`}
+        >
+          {chip}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+export default function Scorecard({
+  scorecard,
+  loading,
+  error,
+  onRetry,
+  stale = false,
+  cachedAt = null,
+}) {
   if (loading && !scorecard) {
     return (
       <div className="space-y-3" aria-busy="true">
@@ -33,6 +67,18 @@ export default function Scorecard({ scorecard, loading, error, onRetry }) {
 
   return (
     <div className="space-y-5">
+      {stale && (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200"
+        >
+          <p className="font-semibold text-amber-100">Stale offline scorecard</p>
+          <p className="mt-0.5">
+            Last updated {formatOfflineSavedAt(cachedAt)}. Showing saved data
+            while disconnected; live updates resume when you reconnect.
+          </p>
+        </div>
+      )}
       {scorecard.innings.map((inn) => (
         <section
           key={inn.number}
@@ -56,6 +102,23 @@ export default function Scorecard({ scorecard, loading, error, onRetry }) {
               <p className="text-xs text-slate-400">{inn.overs} ov</p>
             </div>
           </div>
+
+          {(inn.target !== null && inn.target !== undefined) ||
+          (Array.isArray(inn.thisOver) && inn.thisOver.length > 0) ||
+          (Array.isArray(inn.lastOver) && inn.lastOver.length > 0) ? (
+            <div className="space-y-1.5 border-b border-slate-800 px-4 py-2.5">
+              {inn.target !== null && inn.target !== undefined && (
+                <p className="text-xs text-slate-300">
+                  Target <span className="font-semibold text-white">{inn.target}</span>
+                  {!inn.completed && inn.requiredRunRate !== null && inn.requiredRunRate !== undefined
+                    ? ` · Required RR ${inn.requiredRunRate}`
+                    : ''}
+                </p>
+              )}
+              <OverChips label="This over:" chips={inn.thisOver} />
+              <OverChips label="Last over:" chips={inn.lastOver} />
+            </div>
+          ) : null}
 
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">

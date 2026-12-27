@@ -1,6 +1,6 @@
 import request from 'supertest';
 import WebSocket from 'ws';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { composeServer } from '../src/compose.js';
 import { loadEnv } from '../src/config/env.js';
 import { signToken } from '../src/middleware/auth.js';
@@ -121,6 +121,15 @@ function createMemoryRepos() {
       }
       return count;
     },
+    async findByUser(matchId, userId, limit = 30) {
+      return predictions
+        .filter((p) => p.matchId === matchId && String(p.userId) === String(userId))
+        .sort(
+          (a, b) =>
+            b.cycle - a.cycle || b.innings - a.innings || b.over - a.over
+        )
+        .slice(0, limit);
+    },
     async getLeaderboard(matchId) {
       const byUser = new Map();
       for (const p of predictions) {
@@ -163,8 +172,23 @@ function createMemoryRepos() {
 
   const summaryRepo = {
     async save(summary) {
-      summaries.push(summary);
+      const existing = summaries.find(
+        (s) =>
+          s.matchId === summary.matchId &&
+          s.cycle === summary.cycle &&
+          s.innings === summary.innings
+      );
+      if (existing) Object.assign(existing, summary);
+      else summaries.push(summary);
       return summary;
+    },
+    async exists({ matchId, cycle, innings }) {
+      return summaries.some(
+        (s) => s.matchId === matchId && s.cycle === cycle && s.innings === innings
+      );
+    },
+    async listByMatch(matchId) {
+      return summaries.filter((s) => s.matchId === matchId);
     },
   };
 
@@ -238,6 +262,27 @@ describe('End-to-end composition (Step B)', () => {
     expect(lbRes.status).toBe(200);
     expect(Array.isArray(lbRes.body.leaderboard)).toBe(true);
 
+    // User's own predictions include their picks (auth required)
+    expect(
+      (await request(baseUrl).get('/api/matches/demo/predictions/me')).status
+    ).toBe(401);
+    const myPreds = await request(baseUrl)
+      .get('/api/matches/demo/predictions/me')
+      .set('Authorization', `Bearer ${fanToken}`);
+    expect(myPreds.status).toBe(200);
+    expect(myPreds.body.predictions).toHaveLength(1);
+    expect(myPreds.body.predictions[0]).toMatchObject({
+      innings,
+      over,
+      bucket: '6-10',
+      status: 'open',
+    });
+
+    // Stored summaries endpoint
+    const summariesRes = await request(baseUrl).get('/api/matches/demo/summaries');
+    expect(summariesRes.status).toBe(200);
+    expect(Array.isArray(summariesRes.body.summaries)).toBe(true);
+
     // 5. Simulate ball (fan 403, admin 200)
     expect(
       (
@@ -253,7 +298,10 @@ describe('End-to-end composition (Step B)', () => {
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ action: 'ball' });
     expect(sim1.status).toBe(200);
+    expect(sim1.body).toMatchObject({ action: 'ball' });
     expect(sim1.body.ball.seq).toBe(1);
+    expect(sim1.body.snapshot).toBeTruthy();
+    expect(sim1.body.scorecard).toBeTruthy();
 
     // 6. Balls endpoint
     const ballsRes = await request(baseUrl).get('/api/matches/demo/balls?since=0');
@@ -302,5 +350,105 @@ describe('End-to-end composition (Step B)', () => {
       .send({ question: 'What is the score?' });
     expect(askRes.status).toBe(200);
     expect(typeof askRes.body.answer).toBe('string');
+  });
+
+  it('retries a 429 innings summary once later and replaces the stored template summary', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const repos = createMemoryRepos();
+      const summaryPrompts = [];
+      const adapter = {
+        enabled: true,
+        generate: vi.fn(async ({ prompt }) => {
+          summaryPrompts.push(prompt);
+          if (summaryPrompts.length === 1) {
+            throw Object.assign(new Error('LLM HTTP 429: rate limited'), {
+              code: 'LLM_HTTP_429',
+              status: 429,
+              retryAfterMs: 30,
+            });
+          }
+          const { highlights } = JSON.parse(prompt);
+          return highlights.join(' ');
+        }),
+      };
+      composed = composeServer({
+        env: testEnv,
+        ...repos,
+        adapter,
+        intervalMs: 60_000,
+        rng: () => 0.5, // no wickets, exactly 20 overs in innings 1
+      });
+      await composed.init();
+
+      for (let i = 0; i < 120; i += 1) {
+        await composed.simulator.stepBall();
+      }
+
+      // First attempt stored the template fallback immediately.
+      expect(repos.summaries).toHaveLength(1);
+      expect(repos.summaries[0]).toMatchObject({
+        matchId: 'demo',
+        cycle: 1,
+        innings: 1,
+        source: 'template',
+      });
+      expect(adapter.generate).toHaveBeenCalledTimes(1);
+
+      // Retry runs once after the retry delay and overwrites the same summary.
+      await vi.waitFor(
+        () => {
+          expect(repos.summaries[0].source).toBe('ai');
+        },
+        { timeout: 2000 }
+      );
+      expect(adapter.generate).toHaveBeenCalledTimes(2);
+      expect(repos.summaries).toHaveLength(1);
+      expect(repos.summaries[0].text).toContain('Mumbai Meteors finished on');
+
+      // No further retries are scheduled.
+      await new Promise((r) => setTimeout(r, 400));
+      expect(adapter.generate).toHaveBeenCalledTimes(2);
+      const warned = warnSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+      expect(warned).toContain('scheduling one retry');
+      expect(logSpy.mock.calls.map((c) => c.join(' ')).join('\n')).toContain(
+        'retry succeeded'
+      );
+    } finally {
+      logSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('wires LLM_COMMENTARY_INTERVAL_MS into the queue and daily cap/fallback into the adapter', async () => {
+    const repos = createMemoryRepos();
+    const env = loadEnv({
+      NODE_ENV: 'test',
+      MONGODB_URI: 'mongodb://127.0.0.1:27017/krikbuzz-test',
+      JWT_SECRET: 'e2e-test-secret-at-least-16-chars',
+      JWT_EXPIRES_IN: '1h',
+      LLM_PROVIDER: 'groq',
+      LLM_API_KEY: 'test-key',
+      LLM_MODEL: 'openai/gpt-oss-20b',
+      LLM_COMMENTARY_INTERVAL_MS: '5000',
+      LLM_DAILY_COMMENTARY_CAP: '17',
+      LLM_FALLBACK_PROVIDER: 'gemini',
+      LLM_FALLBACK_API_KEY: 'fallback-test-key',
+      LLM_FALLBACK_MODEL: 'gemini-2.0-flash',
+    });
+    composed = composeServer({
+      env,
+      ...repos,
+      intervalMs: 60_000,
+    });
+    expect(composed.commentaryQueue.getBatchIntervalMs()).toBe(5000);
+    expect(composed.adapter.getStats().dailyCommentary).toMatchObject({
+      cap: 17,
+      capSource: 'env',
+      intervalMs: 5000,
+      estimatedMinutes: 1.42,
+    });
+    expect(composed.adapter.fallback).toMatchObject({ enabled: true, provider: 'gemini' });
   });
 });
