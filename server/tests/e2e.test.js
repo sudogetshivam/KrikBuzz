@@ -421,6 +421,57 @@ describe('End-to-end composition (Step B)', () => {
     }
   });
 
+  it('wires CLIENT_ORIGIN into CORS and the WebSocket origin check', async () => {
+    const repos = createMemoryRepos();
+    const env = loadEnv({
+      NODE_ENV: 'test',
+      MONGODB_URI: 'mongodb://127.0.0.1:27017/krikbuzz-test',
+      JWT_SECRET: 'e2e-origin-secret-at-least-16-chars',
+      JWT_EXPIRES_IN: '1h',
+      CLIENT_ORIGIN: 'https://frontend.example, http://localhost:4173',
+    });
+    composed = composeServer({ env, ...repos, intervalMs: 60_000 });
+    await composed.init();
+    await new Promise((resolve) => composed.server.listen(0, '127.0.0.1', resolve));
+    const { port } = composed.server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const wsUrl = `ws://127.0.0.1:${port}/ws?matchId=demo`;
+
+    const allowedCors = await request(baseUrl)
+      .get('/api/health')
+      .set('Origin', 'https://frontend.example');
+    expect(allowedCors.status).toBe(200);
+    expect(allowedCors.headers['access-control-allow-origin']).toBe('https://frontend.example');
+
+    const deniedCors = await request(baseUrl)
+      .get('/api/health')
+      .set('Origin', 'https://evil.example');
+    expect(deniedCors.status).toBe(200);
+    expect(deniedCors.headers['access-control-allow-origin']).toBeUndefined();
+
+    const noOrigin = await request(baseUrl).get('/api/health');
+    expect(noOrigin.status).toBe(200);
+
+    const wsOpen = (headers = {}) =>
+      new Promise((resolve, reject) => {
+        const ws = new WebSocket(wsUrl, { headers });
+        ws.once('open', () => resolve(ws));
+        ws.once('error', reject);
+        ws.once('unexpected-response', (_req, res) => {
+          res.resume();
+          reject(Object.assign(new Error('rejected'), { statusCode: res.statusCode }));
+        });
+      });
+
+    const allowedWs = await wsOpen({ Origin: 'https://frontend.example' });
+    allowedWs.terminate();
+    const noOriginWs = await wsOpen();
+    noOriginWs.terminate();
+    await expect(wsOpen({ Origin: 'https://evil.example' })).rejects.toMatchObject({
+      statusCode: 403,
+    });
+  });
+
   it('wires LLM_COMMENTARY_INTERVAL_MS into the queue and daily cap/fallback into the adapter', async () => {
     const repos = createMemoryRepos();
     const env = loadEnv({

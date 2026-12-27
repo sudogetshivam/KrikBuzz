@@ -53,11 +53,13 @@ flowchart LR
 
 One Node process owns the HTTP API, WebSocket hub, simulator, and AI queue; `composeServer` wires them and is shared by production and e2e tests. MongoDB is the source of truth for replay and restarts. The client fetches the latest 300 balls, then connects with `since` set to its latest seq; the hub streams missed balls before switching to live broadcasts.
 
+The same codebase supports two deployment shapes: a **single service** (Render serves both the built client and the API) or a **split deployment** (Vercel serves the client built with `VITE_API_URL`/`VITE_WS_URL`, Render runs the API/WebSocket server, and `CLIENT_ORIGIN` allow-lists the Vercel origins for CORS and the WebSocket handshake). Requests without an `Origin` header (tests, curl) still work.
+
 ### PWA and offline scorecard
 
 - **Manifest & service worker:** `client/public/manifest.webmanifest` (standalone, theme `#020617`, 192/512 PNG icons in `client/public/icons/`) and `client/public/sw.js`, registered from `client/src/main.jsx` only in production builds (`npm run build && npm start`; Vite dev skips SW registration so dev modules are not cached).
 - **What the service worker caches:** on install it precaches `/index.html` (and `/`), the hashed `/assets/*` files referenced by it, the manifest, and the icons into `krikbuzz-shell-v1`. Navigations are network-first with the cached shell as the offline fallback; static assets are cache-first with network fallback.
-- **What it never caches:** `/api`, `/api/*`, `/ws`, `/ws/*`, non-GET requests, cross-origin requests, and any request carrying an `Authorization` header are passed straight to the network. Authenticated responses, chat, predictions, Ask, and admin calls are never stored by the service worker.
+- **What it never caches:** `/api`, `/api/*`, `/ws`, `/ws/*`, non-GET requests, cross-origin requests, and any request carrying an `Authorization` header are passed straight to the network. The API/WebSocket path guard runs before the same-origin check, so API calls are never intercepted or cached on either the client origin or a separate API origin (`VITE_API_URL`/`VITE_WS_URL`). Authenticated responses, chat, predictions, Ask, and admin calls are never stored by the service worker.
 - **Last scorecard snapshot:** `client/src/lib/offlineSnapshot.js` stores only the public `snapshot` and `scorecard` returned by `/api/matches` (or in WebSocket `ball` events) in `localStorage` under `krikbuzz_offline_scorecard_v1:<matchId>` together with the cache timestamp. No token, user, prediction, chat, or other user-specific data is saved.
 - **Offline behaviour:** when the app shell opens offline (or the initial match fetch fails), the cached scorecard opens automatically on the Scorecard tab with a visible **stale** banner and the last-updated local date/time (`Stale offline scorecard` / `Offline — showing last saved scorecard (stale)`). When live data is fetched again, or a WebSocket ball arrives, or the browser fires `online`, the stale marker clears, the match refreshes, and the existing WebSocket reconnect loop resumes live updates. A browser `offline` event marks the on-screen snapshot stale immediately.
 - **Verification:** build and start the single service with `npm run build && npm start`, load the app in Chrome, wait for a ball/scorecard, then switch DevTools Network to Offline and reload. The app shell and last scorecard should render with the stale timestamp, while Cache Storage contains only shell/static entries (no `/api/*`). Returning online resumes live updates.
@@ -103,12 +105,29 @@ npm run dev:server
 npm run dev:client
 ```
 
-Run the single-service production build locally:
+To run the client and server on **different origins** locally (the split-deployment setup), create `client/.env` from `client/.env.example` with the backend origin (and set `CLIENT_ORIGIN` in the root `.env` to the client origin, comma-separated if you use several):
+
+```dotenv
+# client/.env (build-time values; restart/reload Vite after changing them)
+VITE_API_URL=http://localhost:4000
+VITE_WS_URL=ws://localhost:4000
+```
+
+```dotenv
+# root .env
+CLIENT_ORIGIN=http://localhost:5173,http://localhost:4173
+```
+
+Then `npm run dev:client` (or `npm run preview --workspace=client`) sends every REST fetch to `VITE_API_URL` and every WebSocket connection to `VITE_WS_URL`; when either variable is unset, the client uses its own origin. `CLIENT_ORIGIN` is applied to both CORS and the WebSocket origin check. A legacy `CORS_ORIGIN` variable is still accepted as a fallback.
+
+Run the production builds locally:
 
 ```bash
-npm run build
-npm start
+npm run build          # server syntax check + client Vite build
+npm start              # single service on http://localhost:4000 (or $PORT)
 ```
+
+`npm run build:client` and `npm run build:server` run the two build steps individually. The server keeps serving `client/dist` (with SPA fallback excluding `/api` and `/ws`), so the Render URL also works on its own without Vercel.
 
 ## Admin Test Login
 
@@ -228,7 +247,8 @@ To scale beyond a single instance: load-balance multiple WebSocket instances wit
 - **MongoDB is required** for auth and persistence. The simulator boots from the `Match`/`Ball` collections; `seq` is globally monotonic per match.
 - **LLM env vars are optional:** When `LLM_PROVIDER`, `LLM_API_KEY`, or `LLM_MODEL` are missing, the server falls back to template commentary, the local abuse list, and keyword intent matching for Ask. Use your own credentials; never commit keys. For Groq, set `LLM_PROVIDER=groq`, `LLM_API_KEY=<new key>`, `LLM_MODEL=openai/gpt-oss-20b` (leave `LLM_REASONING_EFFORT` blank for the `low` default). Leave `LLM_DAILY_COMMENTARY_CAP` blank to derive it from the provider's daily request limit (Groq free tier: 100 requests/day → 30 commentary calls/day ≈ 6 minutes of AI commentary at the default 12 s batch interval); set `LLM_DAILY_REQUEST_LIMIT` if your account/model has a different real limit.
 - **Single simulator writer:** run one server process per MongoDB database. Two processes simulating the same `demo` match will race on the unique `{matchId, seq}` index; the single-service deploy model assumes one writer.
-- **Single-service deployment:** Express 4 serves the compiled Vite bundle (`client/dist`) with an SPA fallback excluding `/api` and `/ws`. Native `ws` shares the same Node `http.Server`.
+- **Single-service deployment:** Express 4 serves the compiled Vite bundle (`client/dist`) with an SPA fallback excluding `/api` and `/ws`. Native `ws` shares the same Node `http.Server`. With no `VITE_*` variables the client uses its own origin, so the Render URL works standalone.
+- **Split deployment (Vercel + Render):** Vercel builds `client/` (`client/vercel.json` rewrites SPA routes to `/index.html`) and bakes `VITE_API_URL`/`VITE_WS_URL` into the bundle at build time; Render runs the API/WebSocket service with `CLIENT_ORIGIN` set to the Vercel origin(s). `apiFetch` prefixes every request with `VITE_API_URL`, `buildWsUrl` uses `VITE_WS_URL` (falling back to same origin when unset), and the service worker never caches API traffic on either origin. Rebuild/redeploy the Vercel project after changing its environment variables.
 - **Rate limits are in-process** (auth and chat). For multi-instance deployments, move them to a shared store.
 - **Client state is bounded:** the feed keeps the latest 300 balls; chat keeps the latest 100 messages. Full history remains available from the API.
 - **Offline is intentionally scorecard-only:** the last cached scorecard/snapshot is shown stale with its cache time; predictions, chat, Ask, and admin actions require the network and are not cached. The service worker is registered only in production builds, and its cache name (`krikbuzz-shell-v1`) can be bumped when precache behaviour changes.
@@ -236,7 +256,7 @@ To scale beyond a single instance: load-balance multiple WebSocket instances wit
 - **Region alignment:** Both Render and MongoDB Atlas should be provisioned in Singapore (preferred on Render) or Mumbai (Atlas nearest option) to minimize database round-trip latency.
 - **Auth env vars:** `ADMIN_EMAIL` / `ADMIN_PASSWORD` are optional in dev/test and should be set in production. If the admin user exists, `seedAdmin` promotes the role and updates the password to match `ADMIN_PASSWORD`.
 
-## Deploy Steps (Render + MongoDB Atlas)
+## Deploy Steps (Render + Vercel + MongoDB Atlas)
 
 ### 1. MongoDB Atlas (Database)
 1. Create a free M0 (or dedicated) cluster in **MongoDB Atlas**.
@@ -245,26 +265,27 @@ To scale beyond a single instance: load-balance multiple WebSocket instances wit
 4. Under **Network Access**, allow connections from your Render service (for quick competition setup, `0.0.0.0/0` — restrict to Render egress IPs if available on your plan).
 5. Copy the **Drivers** connection string (`mongodb+srv://...`) and include a database name, e.g. `/krikbuzz`.
 
-### 2. Render (Single Web Service)
-1. Push this repo to GitHub/GitLab (make sure `.env` is not committed).
+### 2. Render (Backend API + WebSocket + optional single-service client)
+1. Push this repo to GitHub/GitLab (make sure `.env` is not committed; only `.env.example` files belong in git).
 2. In Render, click **New → Web Service** and connect the repository.
 3. Configure the service:
    - **Region:** **Singapore** (matches Atlas `ap-southeast-1`).
-   - **Runtime:** Node (Node 20+ via `engines` in `package.json`).
+   - **Runtime:** Node (Node 22.13+ via `engines` in `package.json`; Render also reads `.node-version` if needed).
    - **Root Directory:** *(leave blank — repo root)*
-   - **Build Command:** `npm install && npm run build`
+   - **Build Command:** `npm install && npm run build` (checks server syntax and builds `client/dist`, so the Render URL also works standalone)
    - **Start Command:** `npm start`
    - **Health Check Path:** `/api/health`
    - **Instance Type:** Starter or higher recommended for always-on WebSockets + simulator (avoid free tier sleeping if live continuity is required during grading).
 4. Add **Environment Variables** in Render:
    - `NODE_ENV` = `production`
-   - `MONGODB_URI` = `<your Atlas mongodb+srv://... string>`
+   - `MONGODB_URI` = `<your Atlas mongodb+srv://... string including /krikbuzz>`
    - `MONGODB_SERVER_SELECTION_TIMEOUT_MS` = `8000`
    - `JWT_SECRET` = `<random string, 32+ chars>`
    - `JWT_EXPIRES_IN` = `7d`
    - `ADMIN_EMAIL` = `<admin email>`
    - `ADMIN_PASSWORD` = `<strong admin password>`
    - `ADMIN_NAME` = `Admin`
+   - `CLIENT_ORIGIN` = `https://<your-project>.vercel.app,http://localhost:5173` — comma-separated allowed browser origins. Add every Vercel production/preview origin you use. Applied to CORS and the WebSocket origin check; requests without an `Origin` header (tests, curl) still work. Leave blank only for a single-service deployment.
    - `LLM_PROVIDER` = `<optional provider name>`
    - `LLM_API_KEY` = `<optional API key>`
    - `LLM_MODEL` = `<optional model name>`
@@ -278,10 +299,27 @@ To scale beyond a single instance: load-balance multiple WebSocket instances wit
    - `LLM_FALLBACK_MODEL` = `<optional fallback model, e.g. gemini-2.0-flash>`
    - `LLM_FALLBACK_BASE_URL` = `<optional OpenAI-compatible fallback base URL>`
    - `LLM_FALLBACK_REASONING_EFFORT` = `<optional low | medium | high>`
-   *(Do not set `PORT` unless needed; Render injects `PORT` automatically and the server binds to `0.0.0.0:$PORT`.)*
+   *(Do not set `PORT` manually; Render injects `PORT` and the server listens on `process.env.PORT` via the validated env, bound to `0.0.0.0`.)*
 5. Click **Create Web Service** and wait for the deploy to finish.
 
-### 3. Verify Deployment
-1. Open `https://<your-app>.onrender.com/api/health` → expect `{"status":"ok"}`.
-2. Open `https://<your-app>.onrender.com/` → expect the Krikbuzz Live page.
-3. Check Render **Logs** for `[db] Connected to MongoDB` and `[server] Listening on http://0.0.0.0:...`.
+### 3. Vercel (Frontend)
+1. In Vercel, click **Add New → Project** and import the same repository.
+2. Configure the project:
+   - **Root Directory:** `client`
+   - **Framework Preset:** Vite
+   - **Build Command:** `npm run build`
+   - **Output Directory:** `dist`
+   - **Install Command:** `npm install` (or leave default)
+3. Add **Environment Variables** for Production (and Preview if you use preview URLs):
+   - `VITE_API_URL` = `https://<your-service>.onrender.com` (backend origin; no trailing slash)
+   - `VITE_WS_URL` = `wss://<your-service>.onrender.com` (backend WebSocket origin; `/ws` is appended automatically, or set `wss://<your-service>.onrender.com/ws` explicitly)
+   - These are build-time Vite variables: redeploy after changing them.
+4. Deploy. `client/vercel.json` rewrites non-file SPA routes to `/index.html`. The client sends every REST request to `VITE_API_URL` and the WebSocket to `VITE_WS_URL`; when either is unset it falls back to the page's own origin. The service worker skips `/api*` and `/ws*` before any origin check and never caches API calls on either origin.
+5. Add the deployed Vercel domain(s) to Render's `CLIENT_ORIGIN` (comma-separated) and let Render redeploy. If you use Vercel preview deployments, add each preview origin or use a stable production alias.
+
+### 4. Verify Deployment
+1. Open `https://<your-service>.onrender.com/api/health` → expect `{"status":"ok"}`.
+2. Open `https://<your-service>.onrender.com/` → expect the Krikbuzz Live page (the Render service still serves the built client on its own).
+3. Open `https://<your-project>.vercel.app/` → expect the Krikbuzz Live page; verify login, live feed updates, reconnect after toggling network/offline, and chat. Browser DevTools should show REST calls to `https://<your-service>.onrender.com/api/...` and the WebSocket to `wss://<your-service>.onrender.com/ws?...`, with CORS `Access-Control-Allow-Origin` set to the Vercel origin.
+4. Check Render **Logs** for `[db] Connected to MongoDB` and `[server] Listening on http://0.0.0.0:...` (the injected `PORT`).
+5. To check the local split deployment: set `client/.env` to `VITE_API_URL=http://localhost:4100` and `VITE_WS_URL=ws://localhost:4100`, set Render/root `.env` `CLIENT_ORIGIN=http://localhost:4173`, run the backend with `PORT=4100 npm start`, and run `npm run preview --workspace=client -- --port 4173`. Verify login, live feed, reconnect, and chat against the two different ports.

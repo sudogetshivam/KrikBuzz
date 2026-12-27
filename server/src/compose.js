@@ -3,6 +3,7 @@ import { createCommentaryQueue } from './ai/commentary.js';
 import { createLlmAdapter } from './ai/llmAdapter.js';
 import { generateInningsSummary, toPublicSummary } from './ai/summary.js';
 import { createApp } from './app.js';
+import { resolveAllowedOrigins } from './config/origins.js';
 import { createMatchSimulator, createMongooseMatchRepo } from './engine/simulator.js';
 import { DEMO_MATCH } from './engine/teams.js';
 import { Summary } from './models/Summary.js';
@@ -269,6 +270,7 @@ export function composeServer({
     getBallsAfter,
     heartbeatIntervalMs,
     matchExists,
+    allowedOrigins: resolveAllowedOrigins(env),
   });
 
   async function init() {

@@ -72,6 +72,8 @@ const envSchema = z.object({
     .toLowerCase()
     .pipe(z.enum(['low', 'medium', 'high', '']))
     .optional(),
+  CLIENT_ORIGIN: z.string().trim().optional().or(z.literal('')),
+  // Legacy alias kept so older .env files keep working.
   CORS_ORIGIN: z.string().trim().optional().or(z.literal('')),
 });
 
@@ -125,6 +127,7 @@ export function loadEnv(source = process.env) {
     LLM_FALLBACK_MODEL: data.LLM_FALLBACK_MODEL || undefined,
     LLM_FALLBACK_BASE_URL: data.LLM_FALLBACK_BASE_URL || undefined,
     LLM_FALLBACK_REASONING_EFFORT: data.LLM_FALLBACK_REASONING_EFFORT || undefined,
+    CLIENT_ORIGIN: data.CLIENT_ORIGIN || data.CORS_ORIGIN || undefined,
     CORS_ORIGIN: data.CORS_ORIGIN || undefined,
     llmEnabled,
     llmFallbackEnabled,

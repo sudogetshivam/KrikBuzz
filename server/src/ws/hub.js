@@ -1,4 +1,5 @@
 import { WebSocket, WebSocketServer } from 'ws';
+import { isOriginAllowed, parseAllowedOrigins } from '../config/origins.js';
 
 const DEFAULT_HEARTBEAT_MS = 25_000;
 const DEFAULT_MAX_BUFFER = 500;
@@ -42,8 +43,19 @@ export function createWsHub({
   maxBufferedAmount = DEFAULT_MAX_BUFFERED_AMOUNT,
   maxPayload = 64 * 1024,
   matchExists = null,
+  allowedOrigins = null,
 } = {}) {
-  const wss = new WebSocketServer({ server, path, maxPayload });
+  const origins =
+    allowedOrigins instanceof Set ? allowedOrigins : parseAllowedOrigins(allowedOrigins);
+  const verifyClient = (info, callback) => {
+    const origin = info?.origin || info?.req?.headers?.origin || '';
+    if (isOriginAllowed(origin, origins)) {
+      callback(true);
+    } else {
+      callback(false, 403, 'Forbidden origin');
+    }
+  };
+  const wss = new WebSocketServer({ server, path, maxPayload, verifyClient });
   const rooms = new Map(); // matchId -> Set<clientState>
 
   function removeClient(client) {

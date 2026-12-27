@@ -1,3 +1,5 @@
+import { resolveWsBaseUrl } from './config.js';
+
 export const DEFAULT_MAX_BALLS = 300;
 
 /**
@@ -22,9 +24,13 @@ export function computeBackoffMs(attempt, rng = Math.random) {
   return base + jitter;
 }
 
-export function buildWsUrl(matchId, sinceSeq = null, locationObj = window.location) {
-  const protocol = locationObj.protocol === 'https:' ? 'wss:' : 'ws:';
-  const url = new URL(`${protocol}//${locationObj.host}/ws`);
+export function buildWsUrl(
+  matchId,
+  sinceSeq = null,
+  locationObj = window.location,
+  env
+) {
+  const url = resolveWsBaseUrl(locationObj, env);
   url.searchParams.set('matchId', matchId);
   if (typeof sinceSeq === 'number' && sinceSeq >= 0) {
     url.searchParams.set('since', String(sinceSeq));

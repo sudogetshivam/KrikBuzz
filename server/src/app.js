@@ -7,6 +7,7 @@ import { createAuthRouter } from './routes/auth.js';
 import { createChatRouter } from './routes/chat.js';
 import { createMatchesRouter } from './routes/matches.js';
 import { createPredictionRouter } from './routes/predictions.js';
+import { normalizeOrigin, resolveAllowedOrigins } from './config/origins.js';
 
 export function createApp({
   env,
@@ -21,18 +22,15 @@ export function createApp({
 
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  app.use(helmet());
+  // API responses are consumed by the Vercel frontend when split-deployed;
+  // CORS still restricts which origins may read them.
+  app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 
-  const allowedOrigins = new Set(
-    String(env?.CORS_ORIGIN || '')
-      .split(',')
-      .map((o) => o.trim())
-      .filter(Boolean)
-  );
+  const allowedOrigins = resolveAllowedOrigins(env);
   if (allowedOrigins.size > 0) {
     app.use((req, res, next) => {
       const origin = req.headers.origin;
-      if (origin && allowedOrigins.has(origin)) {
+      if (origin && allowedOrigins.has(normalizeOrigin(origin))) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');

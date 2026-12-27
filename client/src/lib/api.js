@@ -1,3 +1,5 @@
+import { resolveApiUrl } from './config.js';
+
 export class ApiError extends Error {
   constructor(message, status, data = null) {
     super(message);
@@ -15,7 +17,7 @@ export async function apiFetch(path, { method = 'GET', body, token, signal } = {
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(resolveApiUrl(path), {
     method,
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,

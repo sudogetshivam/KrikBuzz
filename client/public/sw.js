@@ -68,9 +68,9 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  if (url.origin !== self.location.origin) return;
 
-  // Live API/WebSocket traffic and any authenticated request stay network-only.
+  // Live API/WebSocket traffic and any authenticated request stay network-only,
+  // on the client origin and on a separate API origin (VITE_API_URL/VITE_WS_URL).
   if (
     url.pathname === '/api' ||
     url.pathname.startsWith('/api/') ||
@@ -80,6 +80,9 @@ self.addEventListener('fetch', (event) => {
   ) {
     return;
   }
+
+  // Any other cross-origin request is network-only too (never cached here).
+  if (url.origin !== self.location.origin) return;
 
   if (url.pathname === '/sw.js') return;
 
